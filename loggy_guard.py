@@ -1,13 +1,69 @@
 ﻿import ctypes
-import sys
 import os
+import sys
 import threading
 import tkinter as tk
 import winsound
 from PIL import Image, ImageTk, ImageSequence
 
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+MOUSEEVENTF_MOVE = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+VK_F15 = 0x7E
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
 class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_ulong),
+        ("wParamL", ctypes.c_ushort),
+        ("wParamH", ctypes.c_ushort),
+    ]
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT),
+        ("hi", HARDWAREINPUT),
+    ]
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [
+        ("type", ctypes.c_ulong),
+        ("u", _INPUT_UNION),
+    ]
+
+def send_keepalive():
+    kb_down = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=VK_F15, dwFlags=0))
+    kb_up = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=VK_F15, dwFlags=KEYEVENTF_KEYUP))
+    m_right = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=1, dy=0, dwFlags=MOUSEEVENTF_MOVE))
+    m_left = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=-1, dy=0, dwFlags=MOUSEEVENTF_MOVE))
+
+    arr = (INPUT * 4)(kb_down, kb_up, m_right, m_left)
+    ctypes.windll.user32.SendInput(4, arr, ctypes.sizeof(INPUT))
 
 def get_idle_seconds() -> float:
     lii = LASTINPUTINFO()
@@ -18,19 +74,21 @@ def get_idle_seconds() -> float:
     return 0.0
 
 class LoggyWatchdog:
-    LIMIT_SECONDS = 180      # 3 minutes Loggy3 limit
-    WARNING_SECONDS = 150    # 2m 30s (30s left -> Red Zone + Alarm)
+    LIMIT_SECONDS = 180
+    WARNING_SECONDS = 150
     ACTIVE_GRACE = 1.5
 
     def __init__(self):
-        base_dir = getattr(sys, "_MEIPASS", os.path.expanduser("~")); self.media_dir = os.path.join(base_dir, "loggy_media")
+        base_dir = getattr(sys, "_MEIPASS", os.path.expanduser("~"))
+        self.media_dir = os.path.join(base_dir, "loggy_media")
         self.root = tk.Tk()
-        self.root.title("Loggy3 Guard")
+        self.root.title("Loggy3 Guard v2.0.0")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
 
         self.is_fullscreen = False
-        self.mini_geometry = "230x56+20+20"
+        self.keep_awake = True  # Starts ON by default; press K to toggle
+        self.mini_geometry = "255x56+20+20"
         self.root.geometry(self.mini_geometry)
 
         self.alarm_playing = False
@@ -39,13 +97,14 @@ class LoggyWatchdog:
         self._cached_key = None
         self.gif_index = 0
 
-        self.mini_frame = tk.Frame(self.root, bg="#FACC15")
+        # Active starts GREEN (#16A34A)
+        self.mini_frame = tk.Frame(self.root, bg="#16A34A")
         self.mini_label = tk.Label(
             self.mini_frame,
-            text="ACTIVE  |  03:00",
+            text="ACTIVE [KA]  |  03:00",
             font=("Segoe UI", 11, "bold"),
-            fg="#111111",
-            bg="#FACC15",
+            fg="#FFFFFF",
+            bg="#16A34A",
             padx=12,
             pady=12,
         )
@@ -61,10 +120,15 @@ class LoggyWatchdog:
         self.root.bind("<Escape>", lambda e: self.is_fullscreen and self.toggle_fullscreen())
         self.root.bind("<f>", self.toggle_fullscreen)
         self.root.bind("<F>", self.toggle_fullscreen)
+        self.root.bind("<k>", self.toggle_keep_awake)
+        self.root.bind("<K>", self.toggle_keep_awake)
 
         self.mini_frame.pack(fill="both", expand=True)
         self.load_assets()
         self.update_loop()
+
+    def toggle_keep_awake(self, event=None):
+        self.keep_awake = not self.keep_awake
 
     def load_gif(self, filename):
         path = os.path.join(self.media_dir, filename)
@@ -87,7 +151,7 @@ class LoggyWatchdog:
         if not self.is_fullscreen:
             x = self.root.winfo_x() + (event.x - self._x)
             y = self.root.winfo_y() + (event.y - self._y)
-            self.mini_geometry = f"230x56+{x}+{y}"
+            self.mini_geometry = f"255x56+{x}+{y}"
             self.root.geometry(self.mini_geometry)
 
     def toggle_fullscreen(self, event=None):
@@ -123,7 +187,7 @@ class LoggyWatchdog:
         left, top = (nw - w) // 2, (nh - h) // 2
         return resized.crop((left, top, left + w, top + h))
 
-    def render_fullscreen(self, state, timer_str, remaining):
+    def render_fullscreen(self, state, timer_str, remaining, suffix):
         w = max(1, self.full_canvas.winfo_width())
         h = max(1, self.full_canvas.winfo_height())
         self.full_canvas.delete("all")
@@ -134,7 +198,7 @@ class LoggyWatchdog:
                     self._photo_ref = ImageTk.PhotoImage(self.fit_image(self.throne_img, w, h))
                     self._cached_key = ("ACTIVE", w, h)
                 self.full_canvas.create_image(0, 0, anchor="nw", image=self._photo_ref)
-            badge_bg, badge_fg, status_txt = "#FACC15", "#111111", f"ACTIVE  |  {timer_str}"
+            badge_bg, badge_fg, status_txt = "#16A34A", "#FFFFFF", f"ACTIVE{suffix}  |  {timer_str}"
 
         elif state == "IDLE":
             if self.car_frames:
@@ -142,7 +206,7 @@ class LoggyWatchdog:
                 self.gif_index += 1
                 self._photo_ref = ImageTk.PhotoImage(self.fit_image(frame, w, h))
                 self.full_canvas.create_image(0, 0, anchor="nw", image=self._photo_ref)
-            badge_bg, badge_fg, status_txt = "#F97316", "#FFFFFF", f"IDLE  |  {timer_str}"
+            badge_bg, badge_fg, status_txt = "#FACC15", "#111111", f"IDLE{suffix}  |  {timer_str}"
 
         else:
             if self.red_frames:
@@ -156,22 +220,28 @@ class LoggyWatchdog:
             badge_fg = "#FFFFFF"
             status_txt = f"{'MOVE NOW!' if remaining > 0 else 'CUTOFF HIT!'}  |  {timer_str}"
 
-        self.full_canvas.create_rectangle(w - 290, 24, w - 24, 82, fill=badge_bg, outline="")
-        self.full_canvas.create_text(w - 157, 53, text=status_txt, font=("Segoe UI", 14, "bold"), fill=badge_fg)
-        self.full_canvas.create_text(w - 157, 100, text="Double-click or press ESC for mini pill", font=("Segoe UI", 10), fill="#E4E4E7")
+        self.full_canvas.create_rectangle(w - 310, 24, w - 24, 82, fill=badge_bg, outline="")
+        self.full_canvas.create_text(w - 167, 53, text=status_txt, font=("Segoe UI", 14, "bold"), fill=badge_fg)
+        self.full_canvas.create_text(w - 167, 100, text="F: Fullscreen | K: Keep-Awake | ESC: Mini", font=("Segoe UI", 10), fill="#E4E4E7")
 
     def update_loop(self):
         idle = get_idle_seconds()
+
+        if self.keep_awake and idle >= self.WARNING_SECONDS:
+            send_keepalive()
+            idle = get_idle_seconds()
+
         remaining = max(0, int(self.LIMIT_SECONDS - idle))
         mins, secs = divmod(remaining, 60)
         timer_str = f"{mins:02d}:{secs:02d}"
+        suffix = " [KA]" if self.keep_awake else ""
 
         if idle < self.ACTIVE_GRACE:
             state = "ACTIVE"
-            self.mini_label.config(text=f"ACTIVE  |  {timer_str}", bg="#FACC15", fg="#111111")
+            self.mini_label.config(text=f"ACTIVE{suffix}  |  {timer_str}", bg="#16A34A", fg="#FFFFFF")
         elif idle < self.WARNING_SECONDS:
             state = "IDLE"
-            self.mini_label.config(text=f"IDLE  |  {timer_str}", bg="#F97316", fg="#FFFFFF")
+            self.mini_label.config(text=f"IDLE{suffix}  |  {timer_str}", bg="#FACC15", fg="#111111")
         else:
             state = "RED"
             self.flash_state = not self.flash_state
@@ -181,7 +251,7 @@ class LoggyWatchdog:
             self.trigger_beep()
 
         if self.is_fullscreen:
-            self.render_fullscreen(state, timer_str, remaining)
+            self.render_fullscreen(state, timer_str, remaining, suffix)
 
         delay = 50 if (self.is_fullscreen and state in ("IDLE", "RED")) else 250
         self.root.after(delay, self.update_loop)
