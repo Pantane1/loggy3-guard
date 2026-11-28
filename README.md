@@ -45,3 +45,19 @@ git clone [https://github.com/Pantane1/loggy3-guard.git](https://github.com/Pant
 cd loggy3-guard
 python -m pip install -r requirements.txt
 python loggy_guard.py
+
+```
+
+### Customizing Full-Screen Visuals
+
+Replace any of the files inside the `loggy_media/` folder while keeping the same filenames:
+
+* `throne.png` — Shown during the **Active** state.
+* `car.gif` — Loops during the **Idle** countdown.
+* `dollars.gif` — Loops during the **30-second Red Warning** state.
+
+---
+
+## 👤 Author
+
+Built by **[Pantane](https://pantane.is-a.dev)**
