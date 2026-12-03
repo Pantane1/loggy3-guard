@@ -1,20 +1,65 @@
 ﻿import ctypes
-import os
-import sys
+import random
 import threading
+import time
 import tkinter as tk
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
 import winsound
-from PIL import Image, ImageTk, ImageSequence
 
-INPUT_MOUSE = 0
-INPUT_KEYBOARD = 1
-MOUSEEVENTF_MOVE = 0x0001
-KEYEVENTF_KEYUP = 0x0002
-VK_F15 = 0x7E
-ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+try:
+    import cv2
+    from PIL import Image, ImageTk
+    HAS_MEDIA = True
+except ImportError:
+    HAS_MEDIA = False
+
+# --- Configuration ---
+EAT = timezone(timedelta(hours=3))
+IDLE_LIMIT_SEC = 180          # Loggy3 3-minute idle cutoff
+RED_ZONE_SEC = 150            # Last 30s (150s -> 180s) triggers red alert
+YELLOW_ZONE_SEC = 90          # 90s -> 149s triggers yellow warning
+MAX_PULSE_SEC = 142.0         # Strictly less than 2m 30s (150s)
+MIN_PULSE_SEC = 35.0          # Natural minimum gap between keep-alive signals
+CUTOFF_HOUR = 2               # 02:30 AM EAT hard stop before 03:00 AM EAT (00:00 UTC) reset
+CUTOFF_MINUTE = 30
+RESET_SAFE_MINUTE = 5         # Re-enables KA after 03:05 AM EAT
+
+MEDIA_DIR = Path.home() / "loggy_media"
+TRANS_KEY = "#010203"         # Transparency key for true circular window
+BADGE_SIZE = 54               # Diameter in pixels
+
+# Colors (Green / Yellow / Red / Cutoff palette)
+BG_GREEN = "#14532d"
+BORDER_GREEN = "#22c55e"
+FG_GREEN = "#86efac"
+
+BG_YELLOW = "#713f12"
+BORDER_YELLOW = "#eab308"
+FG_YELLOW = "#fde047"
+
+BG_RED = "#7f1d1d"
+BORDER_RED = "#ef4444"
+FG_RED = "#fca5a5"
+
+BG_CUTOFF = "#4c0519"
+BORDER_CUTOFF = "#f43f5e"
+FG_CUTOFF = "#fda4af"
+
+# --- Windows API Structures (GetLastInputInfo + SendInput) ---
+PUL = ctypes.POINTER(ctypes.c_ulong)
 
 class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", PUL),
+    ]
 
 class MOUSEINPUT(ctypes.Structure):
     _fields_ = [
@@ -23,47 +68,31 @@ class MOUSEINPUT(ctypes.Structure):
         ("mouseData", ctypes.c_ulong),
         ("dwFlags", ctypes.c_ulong),
         ("time", ctypes.c_ulong),
-        ("dwExtraInfo", ULONG_PTR),
+        ("dwExtraInfo", PUL),
     ]
 
-class KEYBDINPUT(ctypes.Structure):
-    _fields_ = [
-        ("wVk", ctypes.c_ushort),
-        ("wScan", ctypes.c_ushort),
-        ("dwFlags", ctypes.c_ulong),
-        ("time", ctypes.c_ulong),
-        ("dwExtraInfo", ULONG_PTR),
-    ]
-
-class HARDWAREINPUT(ctypes.Structure):
-    _fields_ = [
-        ("uMsg", ctypes.c_ulong),
-        ("wParamL", ctypes.c_ushort),
-        ("wParamH", ctypes.c_ushort),
-    ]
-
-class _INPUT_UNION(ctypes.Union):
-    _fields_ = [
-        ("mi", MOUSEINPUT),
-        ("ki", KEYBDINPUT),
-        ("hi", HARDWAREINPUT),
-    ]
+class INPUT_UNION(ctypes.Union):
+    _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT)]
 
 class INPUT(ctypes.Structure):
-    _anonymous_ = ("u",)
-    _fields_ = [
-        ("type", ctypes.c_ulong),
-        ("u", _INPUT_UNION),
-    ]
+    _fields_ = [("type", ctypes.c_ulong), ("union", INPUT_UNION)]
 
-def send_keepalive():
-    kb_down = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=VK_F15, dwFlags=0))
-    kb_up = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=VK_F15, dwFlags=KEYEVENTF_KEYUP))
-    m_right = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=1, dy=0, dwFlags=MOUSEEVENTF_MOVE))
-    m_left = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=-1, dy=0, dwFlags=MOUSEEVENTF_MOVE))
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+MOUSEEVENTF_MOVE = 0x0001
 
-    arr = (INPUT * 4)(kb_down, kb_up, m_right, m_left)
-    ctypes.windll.user32.SendInput(4, arr, ctypes.sizeof(INPUT))
+# Pool of distinct non-intrusive system signals to shuffle
+SIGNAL_POOL = [
+    ("VK_F13", "key", 0x7C),
+    ("VK_F14", "key", 0x7D),
+    ("VK_F15", "key", 0x7E),
+    ("VK_F16", "key", 0x7F),
+    ("VK_PAUSE", "key", 0x13),
+    ("VK_LSHIFT", "key", 0xA0),
+    ("MOUSE_0PX", "mouse", 0),
+]
+
 
 def get_idle_seconds() -> float:
     lii = LASTINPUTINFO()
@@ -73,191 +102,303 @@ def get_idle_seconds() -> float:
         return max(0.0, millis / 1000.0)
     return 0.0
 
-class LoggyWatchdog:
-    LIMIT_SECONDS = 180
-    WARNING_SECONDS = 150
-    ACTIVE_GRACE = 1.5
 
-    def __init__(self):
-        base_dir = getattr(sys, "_MEIPASS", os.path.expanduser("~"))
-        self.media_dir = os.path.join(base_dir, "loggy_media")
-        self.root = tk.Tk()
-        self.root.title("Loggy3 Guard v2.0.0")
+def _send_key_tap(vk: int):
+    down = INPUT(
+        type=INPUT_KEYBOARD,
+        union=INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=None)),
+    )
+    up = INPUT(
+        type=INPUT_KEYBOARD,
+        union=INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=None)),
+    )
+    ctypes.windll.user32.SendInput(1, ctypes.byref(down), ctypes.sizeof(down))
+    ctypes.windll.user32.SendInput(1, ctypes.byref(up), ctypes.sizeof(up))
+
+
+def _send_mouse_nudge():
+    # 0-pixel relative move resets Windows idle timer without moving cursor
+    inp = INPUT(
+        type=INPUT_MOUSE,
+        union=INPUT_UNION(
+            mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_MOVE, time=0, dwExtraInfo=None)
+        ),
+    )
+    ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+
+class Loggy3GuardApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Loggy3Guard v2.1.0")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
+        self.root.configure(bg=TRANS_KEY)
+        self.root.wm_attributes("-transparentcolor", TRANS_KEY)
+        self.root.geometry(f"{BADGE_SIZE}x{BADGE_SIZE}+24+24")
 
-        self.is_fullscreen = False
-        self.keep_awake = True  # Starts ON by default; press K to toggle
-        self.mini_geometry = "255x56+20+20"
-        self.root.geometry(self.mini_geometry)
+        # Keep-Awake & Shuffled Signal State
+        self.keep_awake = False  # False = "K", True = "KA"
+        self.last_signal_name = None
+        self.next_pulse_interval = self._pick_random_interval()
+        self.last_pulse_time = time.monotonic()
 
-        self.alarm_playing = False
-        self.flash_state = False
+        # 02:30 AM EAT UTC-Boundary Cutoff State
+        self.cutoff_locked = False
+        self.cutoff_beeped_today = False
+        self.last_cutoff_date = None
+
+        # Fullscreen Stage State
+        self.stage_win = None
+        self.stage_label = None
+        self.stage_state = None
+        self.video_cap = None
         self._photo_ref = None
-        self._cached_key = None
-        self.gif_index = 0
 
-        # Active starts GREEN (#16A34A)
-        self.mini_frame = tk.Frame(self.root, bg="#16A34A")
-        self.mini_label = tk.Label(
-            self.mini_frame,
-            text="ACTIVE [KA]  |  03:00",
-            font=("Segoe UI", 11, "bold"),
-            fg="#FFFFFF",
-            bg="#16A34A",
-            padx=12,
-            pady=12,
+        # Circular Badge Canvas (Shows ONLY "K" or "KA")
+        self.canvas = tk.Canvas(
+            self.root,
+            width=BADGE_SIZE,
+            height=BADGE_SIZE,
+            bg=TRANS_KEY,
+            highlightthickness=0,
+            cursor="hand2",
         )
-        self.mini_label.pack(fill="both", expand=True)
-        self.full_canvas = tk.Canvas(self.root, bg="#09090B", highlightthickness=0)
+        self.canvas.pack()
 
-        for widget in (self.mini_label, self.full_canvas):
-            widget.bind("<Double-Button-1>", self.toggle_fullscreen)
-            widget.bind("<Button-3>", lambda e: self.root.destroy())
+        pad = 3
+        self.circle_id = self.canvas.create_oval(
+            pad,
+            pad,
+            BADGE_SIZE - pad,
+            BADGE_SIZE - pad,
+            fill=BG_GREEN,
+            outline=BORDER_GREEN,
+            width=2.5,
+        )
+        self.text_id = self.canvas.create_text(
+            BADGE_SIZE // 2,
+            BADGE_SIZE // 2,
+            text="K",
+            font=("Consolas", 14, "bold"),
+            fill=FG_GREEN,
+        )
 
-        self.mini_label.bind("<Button-1>", self.start_move)
-        self.mini_label.bind("<B1-Motion>", self.do_move)
-        self.root.bind("<Escape>", lambda e: self.is_fullscreen and self.toggle_fullscreen())
-        self.root.bind("<f>", self.toggle_fullscreen)
-        self.root.bind("<F>", self.toggle_fullscreen)
-        self.root.bind("<k>", self.toggle_keep_awake)
-        self.root.bind("<K>", self.toggle_keep_awake)
+        # Drag & Click bindings
+        self._drag_x = 0
+        self._drag_y = 0
+        self._moved = False
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Double-Button-1>", lambda e: self.toggle_stage())
+        self.canvas.bind("<Button-3>", lambda e: self._quit())
 
-        self.mini_frame.pack(fill="both", expand=True)
-        self.load_assets()
-        self.update_loop()
+        # Keyboard hotkeys when focused
+        self.root.bind("<k>", lambda e: self.toggle_keep_awake())
+        self.root.bind("<K>", lambda e: self.toggle_keep_awake())
+        self.root.bind("<f>", lambda e: self.toggle_stage())
+        self.root.bind("<F>", lambda e: self.toggle_stage())
+        self.root.bind("<Escape>", lambda e: self._close_stage())
 
-    def toggle_keep_awake(self, event=None):
-        self.keep_awake = not self.keep_awake
+        self._tick()
 
-    def load_gif(self, filename):
-        path = os.path.join(self.media_dir, filename)
-        if os.path.isfile(path):
-            img = Image.open(path)
-            return [f.copy().convert("RGB") for f in ImageSequence.Iterator(img)]
-        return []
+    def _pick_random_interval(self) -> float:
+        """Pick a fresh random delay strictly less than 2m 30s (150s)."""
+        return round(random.uniform(MIN_PULSE_SEC, MAX_PULSE_SEC), 2)
 
-    def load_assets(self):
-        throne_file = os.path.join(self.media_dir, "throne.png")
-        self.throne_img = Image.open(throne_file).convert("RGB") if os.path.isfile(throne_file) else None
-        self.car_frames = self.load_gif("car.gif")
-        self.red_frames = self.load_gif("dollars.gif")
+    def _dispatch_shuffled_signal(self):
+        """Shuffle signal pool and fire one distinct from the previous pulse."""
+        candidates = [s for s in SIGNAL_POOL if s[0] != self.last_signal_name]
+        random.shuffle(candidates)
+        sig_name, sig_type, sig_code = random.choice(candidates)
 
-    def start_move(self, event):
-        if not self.is_fullscreen:
-            self._x, self._y = event.x, event.y
-
-    def do_move(self, event):
-        if not self.is_fullscreen:
-            x = self.root.winfo_x() + (event.x - self._x)
-            y = self.root.winfo_y() + (event.y - self._y)
-            self.mini_geometry = f"255x56+{x}+{y}"
-            self.root.geometry(self.mini_geometry)
-
-    def toggle_fullscreen(self, event=None):
-        self.is_fullscreen = not self.is_fullscreen
-        self._cached_key = None
-        if self.is_fullscreen:
-            self.mini_frame.pack_forget()
-            w, h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-            self.root.geometry(f"{w}x{h}+0+0")
-            self.full_canvas.pack(fill="both", expand=True)
-            self.root.focus_force()
+        if sig_type == "key":
+            _send_key_tap(sig_code)
         else:
-            self.full_canvas.pack_forget()
-            self.root.geometry(self.mini_geometry)
-            self.mini_frame.pack(fill="both", expand=True)
+            _send_mouse_nudge()
 
-    def trigger_beep(self):
-        if self.alarm_playing:
+        self.last_signal_name = sig_name
+        self.last_pulse_time = time.monotonic()
+        self.next_pulse_interval = self._pick_random_interval()
+
+    def _check_eat_cutoff(self) -> bool:
+        """
+        At 02:30 AM EAT (until 03:05 AM EAT):
+        - Automatically shifts KA -> K (stops all signals)
+        - Sounds a 4-tone descending beep alert to stop & upload before 03:00 AM EAT (00:00 UTC)
+        """
+        now_eat = datetime.now(EAT)
+        today_key = now_eat.strftime("%Y-%m-%d")
+
+        if now_eat.hour == 3 and now_eat.minute >= RESET_SAFE_MINUTE:
+            if self.cutoff_locked or self.last_cutoff_date != today_key:
+                self.cutoff_locked = False
+                self.cutoff_beeped_today = False
+                self.last_cutoff_date = today_key
+
+        in_window = (
+            (now_eat.hour == CUTOFF_HOUR and now_eat.minute >= CUTOFF_MINUTE)
+            or (now_eat.hour == 3 and now_eat.minute < RESET_SAFE_MINUTE)
+        )
+
+        if in_window:
+            self.cutoff_locked = True
+            if self.keep_awake:
+                self.keep_awake = False  # Shift KA -> K immediately
+            if not self.cutoff_beeped_today:
+                self.cutoff_beeped_today = True
+                threading.Thread(target=self._play_cutoff_alarm, daemon=True).start()
+            return True
+
+        self.cutoff_locked = False
+        return False
+
+    @staticmethod
+    def _play_cutoff_alarm():
+        for freq in (1150, 900, 680, 900):
+            winsound.Beep(freq, 220)
+            time.sleep(0.06)
+
+    @staticmethod
+    def _play_red_beep():
+        winsound.Beep(880, 140)
+
+    def toggle_keep_awake(self):
+        if self.cutoff_locked:
+            threading.Thread(target=lambda: winsound.Beep(440, 180), daemon=True).start()
             return
-        self.alarm_playing = True
-        def worker():
-            try:
-                winsound.Beep(1250, 220)
-            finally:
-                self.alarm_playing = False
-        threading.Thread(target=worker, daemon=True).start()
+        self.keep_awake = not self.keep_awake
+        if self.keep_awake:
+            self.last_pulse_time = time.monotonic()
+            self.next_pulse_interval = self._pick_random_interval()
 
-    def fit_image(self, pil_img, w, h):
-        iw, ih = pil_img.size
-        scale = max(w / iw, h / ih)
-        nw, nh = int(iw * scale), int(ih * scale)
-        resized = pil_img.resize((nw, nh), Image.Resampling.BILINEAR)
-        left, top = (nw - w) // 2, (nh - h) // 2
-        return resized.crop((left, top, left + w, top + h))
+    # --- Drag / Click Handlers ---
+    def _on_press(self, event):
+        self._drag_x = event.x
+        self._drag_y = event.y
+        self._moved = False
 
-    def render_fullscreen(self, state, timer_str, remaining, suffix):
-        w = max(1, self.full_canvas.winfo_width())
-        h = max(1, self.full_canvas.winfo_height())
-        self.full_canvas.delete("all")
+    def _on_drag(self, event):
+        if abs(event.x - self._drag_x) > 3 or abs(event.y - self._drag_y) > 3:
+            self._moved = True
+        x = self.root.winfo_x() + (event.x - self._drag_x)
+        y = self.root.winfo_y() + (event.y - self._drag_y)
+        self.root.geometry(f"+{x}+{y}")
 
-        if state == "ACTIVE":
-            if self.throne_img:
-                if self._cached_key != ("ACTIVE", w, h):
-                    self._photo_ref = ImageTk.PhotoImage(self.fit_image(self.throne_img, w, h))
-                    self._cached_key = ("ACTIVE", w, h)
-                self.full_canvas.create_image(0, 0, anchor="nw", image=self._photo_ref)
-            badge_bg, badge_fg, status_txt = "#16A34A", "#FFFFFF", f"ACTIVE{suffix}  |  {timer_str}"
+    def _on_release(self, _event):
+        if not self._moved:
+            self.toggle_keep_awake()
 
-        elif state == "IDLE":
-            if self.car_frames:
-                frame = self.car_frames[self.gif_index % len(self.car_frames)]
-                self.gif_index += 1
-                self._photo_ref = ImageTk.PhotoImage(self.fit_image(frame, w, h))
-                self.full_canvas.create_image(0, 0, anchor="nw", image=self._photo_ref)
-            badge_bg, badge_fg, status_txt = "#FACC15", "#111111", f"IDLE{suffix}  |  {timer_str}"
-
+    # --- Fullscreen Media Stage ($HOME\loggy_media: throne / car / dollars) ---
+    def toggle_stage(self):
+        if self.stage_win and tk.Toplevel.winfo_exists(self.stage_win):
+            self._close_stage()
         else:
-            if self.red_frames:
-                frame = self.red_frames[self.gif_index % len(self.red_frames)]
-                self.gif_index += 1
-                self._photo_ref = ImageTk.PhotoImage(self.fit_image(frame, w, h))
-                self.full_canvas.create_image(0, 0, anchor="nw", image=self._photo_ref)
-            border_color = "#EF4444" if self.flash_state else "#7F1D1D"
-            self.full_canvas.create_rectangle(6, 6, w - 6, h - 6, outline=border_color, width=14)
-            badge_bg = "#DC2626" if self.flash_state else "#7F1D1D"
-            badge_fg = "#FFFFFF"
-            status_txt = f"{'MOVE NOW!' if remaining > 0 else 'CUTOFF HIT!'}  |  {timer_str}"
+            self.stage_win = tk.Toplevel(self.root)
+            self.stage_win.attributes("-fullscreen", True)
+            self.stage_win.attributes("-topmost", True)
+            self.stage_win.configure(bg="black")
+            self.stage_label = tk.Label(self.stage_win, bg="black", fg="white", font=("Consolas", 18, "bold"))
+            self.stage_label.pack(expand=True, fill="both")
+            self.stage_win.bind("<Escape>", lambda e: self._close_stage())
+            self.stage_win.bind("<k>", lambda e: self.toggle_keep_awake())
+            self.stage_win.bind("<K>", lambda e: self.toggle_keep_awake())
+            self.stage_state = None
 
-        self.full_canvas.create_rectangle(w - 310, 24, w - 24, 82, fill=badge_bg, outline="")
-        self.full_canvas.create_text(w - 167, 53, text=status_txt, font=("Segoe UI", 14, "bold"), fill=badge_fg)
-        self.full_canvas.create_text(w - 167, 100, text="F: Fullscreen | K: Keep-Awake | ESC: Mini", font=("Segoe UI", 10), fill="#E4E4E7")
+    def _close_stage(self):
+        if self.video_cap is not None:
+            self.video_cap.release()
+            self.video_cap = None
+        if self.stage_win and tk.Toplevel.winfo_exists(self.stage_win):
+            self.stage_win.destroy()
+        self.stage_win = None
+        self.stage_state = None
 
-    def update_loop(self):
-        idle = get_idle_seconds()
+    def _find_media_file(self, stem: str):
+        if not MEDIA_DIR.exists():
+            return None
+        for ext in (".mp4", ".webm", ".avi", ".gif", ".png", ".jpg", ".jpeg", ".webp"):
+            p = MEDIA_DIR / f"{stem}{ext}"
+            if p.exists():
+                return p
+        return None
 
-        if self.keep_awake and idle >= self.WARNING_SECONDS:
-            send_keepalive()
-            idle = get_idle_seconds()
+    def _update_stage(self, zone: str):
+        if not (self.stage_win and tk.Toplevel.winfo_exists(self.stage_win)):
+            return
+        stem_map = {"green": "throne", "yellow": "car", "red": "dollars", "cutoff": "dollars"}
+        target_stem = stem_map.get(zone, "throne")
 
-        remaining = max(0, int(self.LIMIT_SECONDS - idle))
-        mins, secs = divmod(remaining, 60)
-        timer_str = f"{mins:02d}:{secs:02d}"
-        suffix = " [KA]" if self.keep_awake else ""
+        if self.stage_state != target_stem:
+            self.stage_state = target_stem
+            if self.video_cap is not None:
+                self.video_cap.release()
+                self.video_cap = None
+            media_path = self._find_media_file(target_stem)
+            if media_path and HAS_MEDIA:
+                if media_path.suffix.lower() in (".mp4", ".webm", ".avi"):
+                    self.video_cap = cv2.VideoCapture(str(media_path))
+                else:
+                    img = Image.open(media_path)
+                    sw = self.stage_win.winfo_screenwidth()
+                    sh = self.stage_win.winfo_screenheight()
+                    img = img.resize((sw, sh), Image.Resampling.LANCZOS)
+                    self._photo_ref = ImageTk.PhotoImage(img)
+                    self.stage_label.configure(image=self._photo_ref, text="")
+            else:
+                self.stage_label.configure(image="", text=f"LOGGY3GUARD [{target_stem.upper()}]")
 
-        if idle < self.ACTIVE_GRACE:
-            state = "ACTIVE"
-            self.mini_label.config(text=f"ACTIVE{suffix}  |  {timer_str}", bg="#16A34A", fg="#FFFFFF")
-        elif idle < self.WARNING_SECONDS:
-            state = "IDLE"
-            self.mini_label.config(text=f"IDLE{suffix}  |  {timer_str}", bg="#FACC15", fg="#111111")
+        if self.video_cap is not None and HAS_MEDIA:
+            ret, frame = self.video_cap.read()
+            if not ret:
+                self.video_cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ret, frame = self.video_cap.read()
+            if ret:
+                sw = self.stage_win.winfo_screenwidth()
+                sh = self.stage_win.winfo_screenheight()
+                frame = cv2.cvtColor(cv2.resize(frame, (sw, sh)), cv2.COLOR_BGR2RGB)
+                self._photo_ref = ImageTk.PhotoImage(Image.fromarray(frame))
+                self.stage_label.configure(image=self._photo_ref)
+
+    # --- Main 500ms Loop ---
+    def _tick(self):
+        in_cutoff = self._check_eat_cutoff()
+        idle_sec = get_idle_seconds()
+
+        if self.keep_awake and not in_cutoff:
+            elapsed_since_pulse = time.monotonic() - self.last_pulse_time
+            if elapsed_since_pulse >= self.next_pulse_interval or idle_sec >= (IDLE_LIMIT_SEC - 12):
+                self._dispatch_shuffled_signal()
+                idle_sec = get_idle_seconds()
+
+        mode_tag = "KA" if self.keep_awake else "K"
+
+        if in_cutoff:
+            zone = "cutoff"
+            bg, border, fg = BG_CUTOFF, BORDER_CUTOFF, FG_CUTOFF
+        elif idle_sec >= RED_ZONE_SEC:
+            zone = "red"
+            bg, border, fg = BG_RED, BORDER_RED, FG_RED
+            threading.Thread(target=self._play_red_beep, daemon=True).start()
+        elif idle_sec >= YELLOW_ZONE_SEC:
+            zone = "yellow"
+            bg, border, fg = BG_YELLOW, BORDER_YELLOW, FG_YELLOW
         else:
-            state = "RED"
-            self.flash_state = not self.flash_state
-            bg_color = "#DC2626" if self.flash_state else "#7F1D1D"
-            status = "MOVE NOW!" if remaining > 0 else "CUTOFF HIT!"
-            self.mini_label.config(text=f"{status}  |  {timer_str}", bg=bg_color, fg="#FFFFFF")
-            self.trigger_beep()
+            zone = "green"
+            bg, border, fg = BG_GREEN, BORDER_GREEN, FG_GREEN
 
-        if self.is_fullscreen:
-            self.render_fullscreen(state, timer_str, remaining, suffix)
+        self.canvas.itemconfigure(self.circle_id, fill=bg, outline=border)
+        self.canvas.itemconfigure(self.text_id, text=mode_tag, fill=fg)
+        self._update_stage(zone)
+        self.root.after(500, self._tick)
 
-        delay = 50 if (self.is_fullscreen and state in ("IDLE", "RED")) else 250
-        self.root.after(delay, self.update_loop)
+    def _quit(self):
+        self._close_stage()
+        self.root.destroy()
 
-    def run(self):
-        self.root.mainloop()
 
 if __name__ == "__main__":
-    LoggyWatchdog().run()
+    root = tk.Tk()
+    app = Loggy3GuardApp(root)
+    root.mainloop()
